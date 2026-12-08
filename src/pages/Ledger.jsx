@@ -5,6 +5,7 @@ import GlobalHeader          from '../components/GlobalHeader';
 import AddShopkeeperModal    from '../components/AddShopkeeperModal';
 import ShopkeeperDetailsModal from '../components/ShopkeeperDetailsModal';
 import { useApp }            from '../context/AppContext';
+import { computeShopkeeperLedger } from '../utils/posCalculations';
 
 export default function Ledger() {
   const { shopkeepers, shopkeepersLoading, showAddShopkeeperModal, openAddShopkeeperModal, closeAddShopkeeperModal, globalSearchQuery } = useApp();
@@ -25,7 +26,7 @@ export default function Ledger() {
       return;
     }
 
-    const pending = (acc.totalSales || 0) - (acc.totalPaid || 0);
+    const { pendingBalance: pending } = computeShopkeeperLedger(acc);
     if (pending <= 0) {
       alert("This shopkeeper has no pending balance.");
       return;
@@ -126,13 +127,14 @@ export default function Ledger() {
                   <th>Phone Number</th>
                   <th>Total Sales</th>
                   <th>Amount Paid</th>
+                  <th>Advance Given</th>
                   <th>Pending Balance</th>
                   <th style={{ textAlign: 'right' }}>Actions</th>
                 </tr>
               </thead>
               <tbody>
                 {filteredShopkeepers.map(acc => {
-                  const pending = (acc.totalSales || 0) - (acc.totalPaid || 0);
+                  const { totalSales, totalPaid, totalAdvances, pendingBalance: pending, customerCredit } = computeShopkeeperLedger(acc);
                   return (
                     <tr key={acc.id}>
                       <td className="font-bold text-primary">{acc.name}</td>
@@ -142,10 +144,11 @@ export default function Ledger() {
                           {acc.phone || 'N/A'}
                         </span>
                       </td>
-                      <td>₨ {(acc.totalSales || 0).toLocaleString()}</td>
-                      <td className="text-success">₨ {(acc.totalPaid || 0).toLocaleString()}</td>
+                      <td>₨ {totalSales.toLocaleString()}</td>
+                      <td className="text-success">₨ {totalPaid.toLocaleString()}</td>
+                      <td style={{ color: totalAdvances > 0 ? '#f59e0b' : '#71717a' }}>₨ {totalAdvances.toLocaleString()}</td>
                       <td className={`font-bold ${pending > 0 ? 'text-danger' : 'text-success'}`}>
-                        ₨ {pending.toLocaleString()}
+                        {customerCredit > 0 ? `Credit ₨ ${customerCredit.toLocaleString()}` : `₨ ${pending.toLocaleString()}`}
                         {pending > 0 && (
                           <span className="badge badge-warning" style={{ marginLeft: '8px', fontSize: '0.7rem' }}>Udhaar</span>
                         )}
@@ -184,7 +187,7 @@ export default function Ledger() {
         {!shopkeepersLoading && filteredShopkeepers.length > 0 && (
           <div className="mobile-card-list pb-4 pt-4">
             {filteredShopkeepers.map(acc => {
-              const pending = (acc.totalSales || 0) - (acc.totalPaid || 0);
+              const { totalSales, totalPaid, totalAdvances, pendingBalance: pending, customerCredit } = computeShopkeeperLedger(acc);
               return (
                 <div key={acc.id} className="floating-card" style={{ padding: '16px', boxShadow: 'none', background: '#18181b' }}>
                   <div className="flex justify-between items-start mb-2">
@@ -197,16 +200,20 @@ export default function Ledger() {
                   <div className="flex justify-between text-xs mt-3 pt-3" style={{ borderTop: '1px solid #27272a', paddingBottom: '12px' }}>
                     <div>
                       <span className="text-secondary block">Sales</span>
-                      <span className="text-primary">₨ {(acc.totalSales || 0).toLocaleString()}</span>
+                      <span className="text-primary">₨ {totalSales.toLocaleString()}</span>
                     </div>
                     <div>
                       <span className="text-secondary block">Paid</span>
-                      <span className="text-success">₨ {(acc.totalPaid || 0).toLocaleString()}</span>
+                      <span className="text-success">₨ {totalPaid.toLocaleString()}</span>
+                    </div>
+                    <div>
+                      <span className="text-secondary block">Advance</span>
+                      <span style={{ color: totalAdvances > 0 ? '#f59e0b' : '#71717a' }}>₨ {totalAdvances.toLocaleString()}</span>
                     </div>
                     <div className="text-right">
                       <span className="text-secondary block">Pending</span>
                       <span className={`font-bold ${pending > 0 ? 'text-danger' : 'text-success'}`}>
-                        ₨ {pending.toLocaleString()}
+                        {customerCredit > 0 ? `Credit ₨ ${customerCredit.toLocaleString()}` : `₨ ${pending.toLocaleString()}`}
                       </span>
                     </div>
                   </div>

@@ -1,80 +1,66 @@
 import { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
-import { Plus, Archive, Banknote, AlertTriangle, MoreVertical, X, Eye, Edit2, Trash2 } from 'lucide-react';
+import { Plus, Archive, Banknote, AlertTriangle, X, Eye, Edit2, Trash2 } from 'lucide-react';
 import GlobalHeader from '../components/GlobalHeader';
 import { db } from '../firebase';
-import { collection, onSnapshot, addDoc, serverTimestamp, query, orderBy, doc, updateDoc, deleteDoc, where } from 'firebase/firestore';
+import { collection, onSnapshot, addDoc, serverTimestamp, query, orderBy, doc, updateDoc, deleteDoc } from 'firebase/firestore';
 import { useApp } from '../context/AppContext';
+import {
+  mansToGrams,
+  gramsToMans,
+  gramsToKg,
+  getBatchWeightGrams,
+  getBatchRemainingGrams,
+  computeStockStatus,
+  getPakistanDateKey,
+  formatDisplayDate,
+  formatPKR,
+} from '../utils/posCalculations';
 
 export default function Inventory() {
   const navigate = useNavigate();
-  const { globalSearchQuery } = useApp();
+  const { globalSearchQuery, openSaleModal } = useApp();
   const [inventoryFilter, setInventoryFilter] = useState('All');
   const [inventoryBatches, setInventoryBatches] = useState([]);
-  const [sales, setSales] = useState([]);
   
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [newBatch, setNewBatch] = useState({ supplier: '', weight: '', price: '' });
   const [isSubmitting, setIsSubmitting] = useState(false);
-  
-  const [isSaleModalOpen, setIsSaleModalOpen] = useState(false);
-  const [selectedBatch, setSelectedBatch] = useState(null);
-  const [saleWeight, setSaleWeight] = useState('');
-  const [saleShopkeeper, setSaleShopkeeper] = useState('');
-
-  const [activeDropdown, setActiveDropdown] = useState(null);
   const [editBatch, setEditBatch] = useState(null);
-
-  useEffect(() => {
-    const handleClickOutside = (e) => {
-      if (!e.target.closest('.action-dropdown-container')) {
-        setActiveDropdown(null);
-      }
-    };
-    document.addEventListener('click', handleClickOutside);
-    return () => document.removeEventListener('click', handleClickOutside);
-  }, []);
 
   useEffect(() => {
     const q = query(collection(db, 'inventoryBatches'), orderBy('createdAt', 'desc'));
     const unsubscribe = onSnapshot(q, (snapshot) => {
       const batches = [];
-      snapshot.forEach((doc) => {
-        batches.push({ _id: doc.id, ...doc.data() });
+      snapshot.forEach((docSnap) => {
+        batches.push({ _id: docSnap.id, ...docSnap.data() });
       });
       setInventoryBatches(batches);
     });
     return () => unsubscribe();
   }, []);
 
-  useEffect(() => {
-    const unsubscribe = onSnapshot(collection(db, 'sales'), (snapshot) => {
-      const s = [];
-      snapshot.forEach((doc) => {
-        s.push({ _id: doc.id, ...doc.data() });
-      });
-      setSales(s);
-    });
-    return () => unsubscribe();
-  }, []);
-
   const handleAddBatch = async (e) => {
     e.preventDefault();
-    if (!newBatch.supplier || !newBatch.weight || !newBatch.price) return;
+    if (!newBatch.supplier || !newBatch.weight || !newBatch.price || isSubmitting) return;
     setIsSubmitting(true);
     try {
       const batchId = `B-${Math.floor(1000 + Math.random() * 9000)}`;
-      const dateOptions = { day: '2-digit', month: 'short', year: 'numeric' };
-      const formattedDate = new Date().toLocaleDateString('en-GB', dateOptions);
+      const businessDate = getPakistanDateKey();
+      const formattedDate = formatDisplayDate(businessDate);
+      const weightGrams = mansToGrams(newBatch.weight);
 
       await addDoc(collection(db, 'inventoryBatches'), {
         id: batchId,
-        supplier: newBatch.supplier,
-        weight: newBatch.weight,
-        remaining: newBatch.weight,
-        price: newBatch.price,
+        supplier: newBatch.supplier.trim(),
+        weightGrams,
+        remainingGrams: weightGrams,
+        weight: gramsToMans(weightGrams).toString(),
+        remaining: gramsToMans(weightGrams).toString(),
+        price: Number(newBatch.price),
         status: 'In Stock',
+        businessDate,
         date: formattedDate,
         createdAt: serverTimestamp()
       });
@@ -124,80 +110,37 @@ export default function Inventory() {
   };
 
   const handleSaleClick = (batch) => {
-    setSelectedBatch(batch);
-    setSaleWeight('');
-    setSaleShopkeeper('');
-    setIsSaleModalOpen(true);
+    openSaleModal(batch.id);
   };
-
-  const handleMakeSale = async (e) => {
-    e.preventDefault();
-    if (!selectedBatch || !saleWeight) return;
-    setIsSubmitting(true);
-    try {
-      const currentRemaining = parseFloat(selectedBatch.computedRemaining || selectedBatch.remaining || 0);
-      const deducted = parseFloat(saleWeight);
-      let newRemaining = currentRemaining - deducted;
-      if (newRemaining < 0) newRemaining = 0;
-      
-      let newStatus = 'In Stock';
-      if (newRemaining <= 0) {
-        newStatus = 'Sold Out';
-      } else if (newRemaining <= 20) {
-        newStatus = 'Low';
-      }
-
-      const batchRef = doc(db, 'inventoryBatches', selectedBatch._id);
-      await updateDoc(batchRef, {
-        remaining: newRemaining.toString(),
-        status: newStatus
-      });
-
-      const totalSaleValue = deducted * parseFloat(selectedBatch.price || 0);
-      const formattedDate = new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
-      
-      await addDoc(collection(db, 'sales'), {
-        shopkeeperName: saleShopkeeper || 'Walk-in Customer',
-        batchId: selectedBatch.id,
-        weight: deducted.toString(),
-        rate: selectedBatch.price || 0,
-        total: totalSaleValue,
-        paymentStatus: 'Paid',
-        date: formattedDate,
-        createdAt: serverTimestamp()
-      });
-
-      setIsSaleModalOpen(false);
-      setSelectedBatch(null);
-      setSaleWeight('');
-      setSaleShopkeeper('');
-    } catch (error) {
-      console.error("Error updating batch: ", error);
-    }
-    setIsSubmitting(false);
-  };
-
-  const salesByBatch = sales.reduce((acc, sale) => {
-    if (!acc[sale.batchId]) acc[sale.batchId] = 0;
-    acc[sale.batchId] += (parseFloat(sale.weight) || 0);
-    return acc;
-  }, {});
 
   const computedBatches = inventoryBatches.map(batch => {
-    const originalWeight = parseFloat(batch.weight) || 0;
-    const soldWeight = salesByBatch[batch.id] || 0;
-    const computedRemaining = Number((originalWeight - soldWeight).toFixed(2));
-    
-    let computedStatus = 'In Stock';
-    if (computedRemaining <= 0) computedStatus = 'Sold Out';
-    else if (computedRemaining <= 20) computedStatus = 'Low';
+    const weightGrams = getBatchWeightGrams(batch);
+    const remainingGrams = getBatchRemainingGrams(batch);
+    const soldGrams = Math.max(0, weightGrams - remainingGrams);
+    const computedRemaining = Number(gramsToMans(remainingGrams).toFixed(2));
+    const computedSold = Number(gramsToMans(soldGrams).toFixed(2));
+    const computedStatus = computeStockStatus(remainingGrams);
 
-    return { ...batch, computedRemaining, computedSold: soldWeight, computedStatus };
+    return {
+      ...batch,
+      weightGrams,
+      remainingGrams,
+      soldGrams,
+      computedRemaining,
+      computedSold,
+      computedStatus,
+    };
   });
 
-  const totalRemaining   = computedBatches.reduce((acc, b) => acc + b.computedRemaining, 0);
-  const estimatedValue   = computedBatches.reduce((acc, b) => acc + (b.computedRemaining * (parseFloat(b.price) || 12000)), 0);
-  const lowBatchesCount  = computedBatches.filter(b => b.computedStatus === 'Low' || b.computedStatus === 'Sold Out').length;
+  const totalRemainingGrams = computedBatches.reduce((acc, b) => acc + b.remainingGrams, 0);
+  const totalPurchasedGrams = computedBatches.reduce((acc, b) => acc + b.weightGrams, 0);
+  const totalSoldGrams = computedBatches.reduce((acc, b) => acc + b.soldGrams, 0);
+  const totalRemaining = Number(gramsToMans(totalRemainingGrams).toFixed(2));
+  const estimatedValue = computedBatches.reduce(
+    (acc, b) => acc + (gramsToMans(b.remainingGrams) * (parseFloat(b.price) || 0)),
+    0
+  );
+  const lowBatchesCount = computedBatches.filter(b => b.computedStatus === 'Low' || b.computedStatus === 'Sold Out').length;
   
   const filtered = computedBatches.filter(b => {
     // 1. Tab filter
@@ -226,6 +169,9 @@ export default function Inventory() {
             <Archive size={18} className="text-primary" />
           </div>
           <h2 className="text-2xl text-primary">{parseFloat(totalRemaining.toFixed(2))} Mans</h2>
+          <p className="text-xs text-secondary mt-1">
+            {gramsToKg(totalRemainingGrams).toFixed(1)} KG · Purchased: {gramsToMans(totalPurchasedGrams).toFixed(1)}M · Sold: {gramsToMans(totalSoldGrams).toFixed(1)}M
+          </p>
         </div>
 
         <div
@@ -244,7 +190,7 @@ export default function Inventory() {
             <p className="text-sm text-secondary">Estimated Stock Value</p>
             <Banknote size={18} className="text-success" />
           </div>
-          <h2 className="text-2xl text-success">₨ {estimatedValue.toLocaleString()}</h2>
+          <h2 className="text-2xl text-success">{formatPKR(estimatedValue)}</h2>
         </div>
       </div>
 
@@ -497,85 +443,6 @@ export default function Inventory() {
         document.body
       )}
 
-      {/* ── Quick Sale Modal ── */}
-      {isSaleModalOpen && selectedBatch && createPortal(
-        <div className="modal-overlay" onClick={() => setIsSaleModalOpen(false)}>
-          <div className="modal-box" style={{ maxWidth: '460px' }} onClick={e => e.stopPropagation()}>
-            <div className="modal-header">
-              <div className="modal-title-group">
-                <div className="modal-icon"><Banknote size={20} /></div>
-                <div>
-                  <h2 className="modal-title">Quick Sale</h2>
-                  <p className="modal-subtitle">Fast stock deduction for {selectedBatch.id}</p>
-                </div>
-              </div>
-              <button className="modal-close" onClick={() => setIsSaleModalOpen(false)}><X size={20} /></button>
-            </div>
-            
-            <form onSubmit={handleMakeSale}>
-              <div className="modal-body" style={{ gap: '16px' }}>
-                <div style={{ background: 'rgba(59,130,246,0.05)', padding: '12px', borderRadius: '8px', border: '1px solid rgba(59,130,246,0.2)' }}>
-                  <p className="text-sm text-secondary mb-1">
-                    Batch: <span className="text-accent">{selectedBatch.id}</span> ({selectedBatch.supplier})
-                  </p>
-                  <p className="text-sm mb-0">
-                    Current Stock: <span className="font-bold text-primary">{parseFloat(Number(selectedBatch.remaining).toFixed(2))} Mans</span>
-                  </p>
-                </div>
-
-                <div className="modal-field">
-                  <label className="modal-label">Shopkeeper Name <span className="req">*</span></label>
-                  <div className="modal-input-wrap">
-                    <input 
-                      type="text" 
-                      className="modal-input"
-                      placeholder="e.g. Ali Traders"
-                      value={saleShopkeeper}
-                      onChange={(e) => setSaleShopkeeper(e.target.value)}
-                      required
-                    />
-                  </div>
-                </div>
-
-                <div className="modal-field">
-                  <label className="modal-label">Mans Sold <span className="req">*</span></label>
-                  <div className="modal-input-wrap">
-                    <input 
-                      type="number" 
-                      step="0.1"
-                      max={selectedBatch.remaining}
-                      className="modal-input"
-                      placeholder="e.g. 15"
-                      value={saleWeight}
-                      onChange={(e) => setSaleWeight(e.target.value)}
-                      required
-                    />
-                    <span className="input-suffix">Man</span>
-                  </div>
-                </div>
-              </div>
-
-              <div className="modal-footer">
-                <button 
-                  type="button" 
-                  className="modal-cancel"
-                  onClick={() => setIsSaleModalOpen(false)}
-                >
-                  Cancel
-                </button>
-                <button 
-                  type="submit" 
-                  disabled={isSubmitting}
-                  className="modal-submit"
-                >
-                  <Banknote size={18} /> {isSubmitting ? 'Saving...' : 'Confirm Sale'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>,
-        document.body
-      )}
       {/* ── Edit Batch Modal ── */}
       {editBatch && createPortal(
         <div className="modal-overlay" onClick={() => setEditBatch(null)}>

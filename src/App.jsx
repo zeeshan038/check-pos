@@ -19,154 +19,62 @@ import ProtectedRoute from './components/ProtectedRoute';
 
 import { useState, useEffect } from 'react';
 import { db } from './firebase';
-import { collection, addDoc, updateDoc, doc, serverTimestamp, getDoc, query, orderBy, onSnapshot } from 'firebase/firestore';
+import { collection, query, orderBy, onSnapshot } from 'firebase/firestore';
+import { executeSaleTransaction } from './services/posTransactions';
+import { getBatchRemainingGrams, gramsToMans } from './utils/posCalculations';
 
-// ── Inner Layout (needs access to context) ──────────────────────────────────
 function Layout() {
-  const { showNewSaleModal, closeSaleModal, shopkeepers } = useApp();
+  const { showNewSaleModal, preselectedBatchId, closeSaleModal, shopkeepers } = useApp();
   const [inventoryBatches, setInventoryBatches] = useState([]);
-  const [salesData, setSalesData] = useState([]);
   const [saleSuccessData, setSaleSuccessData] = useState(null);
 
   useEffect(() => {
     const qBatches = query(collection(db, 'inventoryBatches'), orderBy('createdAt', 'desc'));
     const unsubBatches = onSnapshot(qBatches, (snapshot) => {
       const batches = [];
-      snapshot.forEach((doc) => {
-        batches.push({ _id: doc.id, ...doc.data() });
+      snapshot.forEach((docSnap) => {
+        batches.push({ _id: docSnap.id, ...docSnap.data() });
       });
       setInventoryBatches(batches);
     });
 
-    const qSales = query(collection(db, 'sales'), orderBy('createdAt', 'desc'));
-    const unsubSales = onSnapshot(qSales, (snapshot) => {
-      const sales = [];
-      snapshot.forEach((doc) => {
-        sales.push({ _id: doc.id, ...doc.data() });
-      });
-      setSalesData(sales);
-    });
-
     return () => {
       unsubBatches();
-      unsubSales();
     };
   }, []);
 
-  const computedBatches = inventoryBatches.map(batch => {
-    const originalWeight = parseFloat(batch.weight) || 0;
-    const soldWeight = salesData
-      .filter(s => s.batchId === batch.id)
-      .reduce((sum, s) => sum + (parseFloat(s.weight) || 0), 0);
-    const computedRemaining = Number((originalWeight - soldWeight).toFixed(2));
-    return { ...batch, remaining: computedRemaining };
+  const normalizedBatches = inventoryBatches.map(batch => {
+    const remainingGrams = getBatchRemainingGrams(batch);
+    return {
+      ...batch,
+      remainingGrams,
+      remaining: Number(gramsToMans(remainingGrams).toFixed(2)),
+    };
   });
 
   const handleSaveSale = async (data) => {
-    try {
-      const dateOptions = { day: '2-digit', month: 'short', year: 'numeric' };
-      const formattedDate = new Date().toLocaleDateString('en-GB', dateOptions);
-
-      // Find shopkeeper details by name
-      let shopkeeper = shopkeepers.find(
-        s => s.name.trim().toLowerCase() === data.shopkeeper.trim().toLowerCase()
-      );
-
-      if (!shopkeeper) {
-        // Create new shopkeeper
-        const newShopRef = await addDoc(collection(db, 'shopkeepers'), {
-          name: data.shopkeeper.trim(),
-          phone: '',
-          balance: 0,
-          totalSales: 0,
-          totalPaid: 0,
-          createdAt: serverTimestamp()
-        });
-        shopkeeper = {
-          id: newShopRef.id,
-          name: data.shopkeeper.trim()
-        };
-      }
-
-      // 1. Add Sale Document
-      await addDoc(collection(db, 'sales'), {
-        shopkeeperId: shopkeeper.id,
-        shopkeeperName: shopkeeper.name,
-        batchId: data.batchId,
-        weight: data.weight,
-        rate: parseFloat(data.rate),
-        total: data.total,
-        paymentStatus: data.paymentStatus,
-        paymentMethod: data.paymentStatus === 'Paid' ? data.paymentMethod : null,
-        notes: data.notes,
-        date: formattedDate,
-        createdAt: serverTimestamp()
-      });
-
-      // 2. Deduct Weight from Inventory Batch
-      const batch = inventoryBatches.find(b => b.id === data.batchId);
-      if (batch) {
-        const currentRemaining = parseFloat(batch.remaining || 0);
-        const deducted = parseFloat(data.weight);
-        let newRemaining = currentRemaining - deducted;
-        if (newRemaining < 0) newRemaining = 0;
-        
-        let newStatus = 'In Stock';
-        if (newRemaining <= 0) newStatus = 'Sold Out';
-        else if (newRemaining <= 20) newStatus = 'Low';
-
-        await updateDoc(doc(db, 'inventoryBatches', batch._id), {
-          remaining: newRemaining.toString(),
-          status: newStatus
-        });
-      }
-
-      // 3. Update Shopkeeper Ledger
-      const shopRef = doc(db, 'shopkeepers', shopkeeper.id);
-      const shopSnap = await getDoc(shopRef);
-      let oldPending = 0;
-      let totalPending = 0;
-      let receivedAmount = 0;
-
-      if (shopSnap.exists()) {
-        const shopData = shopSnap.data();
-        oldPending = (shopData.totalSales || 0) - (shopData.totalPaid || 0);
-        
-        let updatedSales = (shopData.totalSales || 0) + data.total;
-        let updatedPaid = (shopData.totalPaid || 0);
-        
-        if (data.paymentStatus === 'Paid') {
-          updatedPaid += data.total;
-          receivedAmount = data.total;
-        }
-
-        totalPending = updatedSales - updatedPaid;
-
-        await updateDoc(shopRef, {
-          totalSales: updatedSales,
-          totalPaid: updatedPaid
-        });
-      }
-
-      // 4. Trigger Success Modal
-      setSaleSuccessData({
-        shopkeeperName: shopkeeper.name,
-        shopkeeperPhone: shopkeeper.phone || '',
-        weight: data.weight,
-        rate: data.rate,
-        total: data.total,
-        paymentStatus: data.paymentStatus,
-        paymentMethod: data.paymentStatus === 'Paid' ? data.paymentMethod : null,
-        date: formattedDate,
-        oldPending,
-        totalPending,
-        receivedAmount
-      });
-
-      closeSaleModal();
-    } catch (error) {
-      console.error("Error saving sale:", error);
+    const shopkeeper = shopkeepers.find(
+      s => s.name.trim().toLowerCase() === data.shopkeeper.trim().toLowerCase()
+    );
+    const batch = inventoryBatches.find(b => b.id === data.batchId || b._id === data.batchId);
+    if (!batch) {
+      throw new Error('Selected batch not found.');
     }
+
+    const result = await executeSaleTransaction({
+      shopkeeperId: shopkeeper ? shopkeeper.id : null,
+      shopkeeperName: shopkeeper ? shopkeeper.name : data.shopkeeper.trim(),
+      batchDocId: batch._id,
+      weightGrams: data.weightGrams,
+      ratePerMan: parseFloat(data.rate),
+      paymentStatus: data.paymentStatus,
+      paymentMethod: data.paymentMethod,
+      dueDate: data.dueDate || null,
+      notes: data.notes,
+    });
+
+    setSaleSuccessData(result);
+    closeSaleModal();
   };
 
   return (
@@ -182,8 +90,9 @@ function Layout() {
         <NewSaleModal
           onClose={closeSaleModal}
           onSave={handleSaveSale}
-          batches={computedBatches}
+          batches={normalizedBatches}
           shopkeepers={shopkeepers}
+          initialBatchId={preselectedBatchId}
         />
       )}
 
@@ -230,13 +139,9 @@ function Layout() {
                       phone = '92' + phone;
                     }
 
-                    let waUrl = '';
-                    if (phone) {
-                      waUrl = `https://wa.me/${phone}?text=${encodeURIComponent(message)}`;
-                    } else {
-                      // Fallback if no phone is saved
-                      waUrl = `https://api.whatsapp.com/send?text=${encodeURIComponent(message)}`;
-                    }
+                    const waUrl = phone
+                      ? `https://wa.me/${phone}?text=${encodeURIComponent(message)}`
+                      : `https://api.whatsapp.com/send?text=${encodeURIComponent(message)}`;
                     window.open(waUrl, '_blank');
                     setSaleSuccessData(null);
                   }}

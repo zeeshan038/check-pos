@@ -26,10 +26,17 @@ export function AppProvider({ children }) {
 
   // ── Modal state ──────────────────────────────────────────────────────────
   const [showNewSaleModal, setShowNewSaleModal]           = useState(false);
+  const [preselectedBatchId, setPreselectedBatchId]       = useState('');
   const [showAddShopkeeperModal, setShowAddShopkeeperModal] = useState(false);
 
-  const openSaleModal           = () => setShowNewSaleModal(true);
-  const closeSaleModal          = () => setShowNewSaleModal(false);
+  const openSaleModal           = (batchId = '') => {
+    setPreselectedBatchId(typeof batchId === 'string' ? batchId : '');
+    setShowNewSaleModal(true);
+  };
+  const closeSaleModal          = () => {
+    setShowNewSaleModal(false);
+    setPreselectedBatchId('');
+  };
   const openAddShopkeeperModal  = () => setShowAddShopkeeperModal(true);
   const closeAddShopkeeperModal = () => setShowAddShopkeeperModal(false);
 
@@ -70,6 +77,7 @@ export function AppProvider({ children }) {
 
         // Modals
         showNewSaleModal,
+        preselectedBatchId,
         openSaleModal,
         closeSaleModal,
 

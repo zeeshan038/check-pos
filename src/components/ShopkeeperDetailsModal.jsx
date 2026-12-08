@@ -2,8 +2,10 @@
 import { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { X, User, Phone, Wallet, Package, Search, ChevronLeft, ChevronRight, CheckCircle, MessageCircle } from 'lucide-react';
-import { collection, query, where, orderBy, onSnapshot, doc, updateDoc, increment, addDoc, serverTimestamp } from 'firebase/firestore';
+import { collection, query, where, onSnapshot } from 'firebase/firestore';
 import { db } from '../firebase';
+import { executePaymentOrAdvanceTransaction } from '../services/posTransactions';
+import { computeShopkeeperLedger } from '../utils/posCalculations';
 
 export default function ShopkeeperDetailsModal({ shopkeeper, onClose }) {
   const [sales, setSales] = useState([]);
@@ -34,40 +36,17 @@ export default function ShopkeeperDetailsModal({ shopkeeper, onClose }) {
 
   async function handleReceivePayment() {
     const amount = parseFloat(paymentAmount);
-    if (isNaN(amount) || amount <= 0) return;
+    if (isNaN(amount) || amount <= 0 || isPaying) return;
     setIsPaying(true);
     try {
-      const shopRef = doc(db, 'shopkeepers', shopkeeper.id);
-      await updateDoc(shopRef, {
-        totalPaid: increment(amount)
-      });
-      
-      const date = new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
-      
-      await addDoc(collection(db, 'payments'), {
+      const result = await executePaymentOrAdvanceTransaction({
         shopkeeperId: shopkeeper.id,
-        amount: amount,
-        note: paymentNote.trim(),
-        paymentMethod: paymentMethod,
-        date: date,
-        createdAt: serverTimestamp()
-      });
-      
-      const oldPending = (shopkeeper.totalSales || 0) - (shopkeeper.totalPaid || 0);
-      const totalPending = oldPending - amount;
-      
-      setPaymentSuccessData({
         type: 'receive',
-        shopkeeperName: shopkeeper.name,
-        shopkeeperPhone: shopkeeper.phone || '',
-        amount: amount,
-        oldPending: oldPending,
-        totalPending: totalPending,
-        date: date,
-        note: paymentNote.trim(),
-        paymentMethod: paymentMethod
+        amount,
+        paymentMethod,
+        note: paymentNote,
       });
-      
+      setPaymentSuccessData(result);
       setShowPaymentForm(false);
       setPaymentAmount('');
       setPaymentNote('');
@@ -80,41 +59,17 @@ export default function ShopkeeperDetailsModal({ shopkeeper, onClose }) {
 
   async function handleGiveAdvance() {
     const amount = parseFloat(advanceAmount);
-    if (isNaN(amount) || amount <= 0) return;
+    if (isNaN(amount) || amount <= 0 || isAdvancing) return;
     setIsAdvancing(true);
     try {
-      const shopRef = doc(db, 'shopkeepers', shopkeeper.id);
-      // Giving advance increases the debt, so we subtract from totalPaid
-      await updateDoc(shopRef, {
-        totalPaid: increment(-amount)
-      });
-      
-      const date = new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
-      
-      await addDoc(collection(db, 'payments'), {
+      const result = await executePaymentOrAdvanceTransaction({
         shopkeeperId: shopkeeper.id,
-        amount: -amount,
-        note: advanceNote.trim(),
-        paymentMethod: advanceMethod,
-        date: date,
-        createdAt: serverTimestamp()
-      });
-      
-      const oldPending = (shopkeeper.totalSales || 0) - (shopkeeper.totalPaid || 0);
-      const totalPending = oldPending + amount;
-      
-      setPaymentSuccessData({
         type: 'advance',
-        shopkeeperName: shopkeeper.name,
-        shopkeeperPhone: shopkeeper.phone || '',
-        amount: amount,
-        oldPending: oldPending,
-        totalPending: totalPending,
-        date: date,
-        note: advanceNote.trim(),
-        paymentMethod: advanceMethod
+        amount,
+        paymentMethod: advanceMethod,
+        note: advanceNote,
       });
-      
+      setPaymentSuccessData(result);
       setShowAdvanceForm(false);
       setAdvanceAmount('');
       setAdvanceNote('');
@@ -171,14 +126,13 @@ export default function ShopkeeperDetailsModal({ shopkeeper, onClose }) {
     };
   }, [shopkeeper]);
 
-  if (!shopkeeper) return null;
-
-  const pending = (shopkeeper.totalSales || 0) - (shopkeeper.totalPaid || 0);
+  const ledger = computeShopkeeperLedger(shopkeeper);
+  const pending = ledger.pendingBalance;
 
   const transactions = [...sales.map(s => ({ ...s, _type: 'sale' })), ...payments.map(p => ({ ...p, _type: 'payment' }))]
     .sort((a, b) => {
-      const timeA = a.createdAt?.toMillis ? a.createdAt.toMillis() : Date.now();
-      const timeB = b.createdAt?.toMillis ? b.createdAt.toMillis() : Date.now();
+      const timeA = a.createdAt?.toMillis ? a.createdAt.toMillis() : 0;
+      const timeB = b.createdAt?.toMillis ? b.createdAt.toMillis() : 0;
       return timeB - timeA;
     });
 
@@ -194,14 +148,12 @@ export default function ShopkeeperDetailsModal({ shopkeeper, onClose }) {
     );
   });
 
-  const totalPages = Math.ceil(filteredTransactions.length / itemsPerPage);
-  const startIndex = (currentPage - 1) * itemsPerPage;
+  const totalPages = Math.ceil(filteredTransactions.length / itemsPerPage) || 1;
+  const safePage = Math.min(currentPage, totalPages);
+  const startIndex = (safePage - 1) * itemsPerPage;
   const paginatedTransactions = filteredTransactions.slice(startIndex, startIndex + itemsPerPage);
 
-  // Reset to page 1 when search changes
-  useEffect(() => {
-    setCurrentPage(1);
-  }, [searchQuery]);
+  if (!shopkeeper) return null;
 
   return createPortal(
     <div className="modal-overlay" onClick={onClose}>
@@ -224,14 +176,20 @@ export default function ShopkeeperDetailsModal({ shopkeeper, onClose }) {
         <div className="modal-body" style={{ maxHeight: '75vh', overflowY: 'auto', paddingBottom: '24px' }}>
           
           {/* Summary Cards */}
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-6">
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-4 mb-6">
             <div className="floating-card" style={{ padding: '16px', background: 'rgba(255,255,255,0.02)' }}>
               <p className="text-xs text-secondary mb-1">Total Sales</p>
-              <h3 className="text-xl font-bold text-primary">₨ {(shopkeeper.totalSales || 0).toLocaleString()}</h3>
+              <h3 className="text-xl font-bold text-primary">₨ {ledger.totalSales.toLocaleString()}</h3>
             </div>
             <div className="floating-card" style={{ padding: '16px', background: 'rgba(255,255,255,0.02)' }}>
               <p className="text-xs text-secondary mb-1">Amount Paid</p>
-              <h3 className="text-xl font-bold text-success">₨ {(shopkeeper.totalPaid || 0).toLocaleString()}</h3>
+              <h3 className="text-xl font-bold text-success">₨ {ledger.totalPaid.toLocaleString()}</h3>
+            </div>
+            <div className="floating-card" style={{ padding: '16px', background: 'rgba(255,255,255,0.02)' }}>
+              <p className="text-xs text-secondary mb-1">Advance Given</p>
+              <h3 className="text-xl font-bold" style={{ color: ledger.totalAdvances > 0 ? '#f59e0b' : '#71717a' }}>
+                ₨ {ledger.totalAdvances.toLocaleString()}
+              </h3>
             </div>
             <div className="floating-card" style={{ padding: '16px', background: 'rgba(255,255,255,0.02)', borderColor: pending > 0 ? 'rgba(239, 68, 68, 0.3)' : 'var(--border-subtle)', position: 'relative' }}>
               <div className="flex justify-between items-start">
@@ -532,12 +490,9 @@ export default function ShopkeeperDetailsModal({ shopkeeper, onClose }) {
                     } else if (phone.length === 10 && phone.startsWith('3')) {
                       phone = '92' + phone;
                     }
-                    let waUrl = '';
-                    if (phone) {
-                      waUrl = `https://wa.me/${phone}?text=${encodeURIComponent(message)}`;
-                    } else {
-                      waUrl = `https://api.whatsapp.com/send?text=${encodeURIComponent(message)}`;
-                    }
+                    const waUrl = phone
+                      ? `https://wa.me/${phone}?text=${encodeURIComponent(message)}`
+                      : `https://api.whatsapp.com/send?text=${encodeURIComponent(message)}`;
                     window.open(waUrl, '_blank');
                     setPaymentSuccessData(null);
                   }}

@@ -1,4 +1,3 @@
-// src/components/NewSaleModal.jsx
 import { useState } from 'react';
 import {
   X,
@@ -10,51 +9,81 @@ import {
   ChevronDown,
   Layers,
 } from 'lucide-react';
+import {
+  mansToGrams,
+  kgToGrams,
+  gramsToMans,
+  gramsToKg,
+  getBatchRemainingGrams,
+  calculateSaleTotalPaisa,
+  paisaToRupees,
+} from '../utils/posCalculations';
 
-export default function NewSaleModal({ onClose, onSave, batches, shopkeepers }) {
-  const availableBatches = batches.filter(b => parseFloat(b.remaining) > 0);
+export default function NewSaleModal({ onClose, onSave, batches, shopkeepers, initialBatchId = '' }) {
+  const availableBatches = batches.filter(b => getBatchRemainingGrams(b) > 0);
 
   const [form, setForm] = useState({
     shopkeeper: '',
-    batchId: '',
+    batchId: initialBatchId || '',
     weight: '',
+    weightUnit: 'Man',
     rate: '',
     paymentStatus: 'Paid',
     paymentMethod: 'Cash',
+    dueDate: '',
     notes: '',
   });
   const [errors, setErrors] = useState({});
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState('');
 
-  const total =
-    form.weight && form.rate
-      ? parseFloat(form.weight) * parseFloat(form.rate)
+  const weightGrams =
+    form.weight && !isNaN(form.weight) && parseFloat(form.weight) > 0
+      ? form.weightUnit === 'KG'
+        ? kgToGrams(form.weight)
+        : mansToGrams(form.weight)
       : 0;
 
-  const selectedBatch = batches.find(b => b.id === form.batchId);
-  const maxWeight = selectedBatch ? parseFloat(selectedBatch.remaining) : Infinity;
+  const total =
+    weightGrams > 0 && form.rate && !isNaN(form.rate) && parseFloat(form.rate) > 0
+      ? paisaToRupees(calculateSaleTotalPaisa(weightGrams, parseFloat(form.rate)))
+      : 0;
+
+  const selectedBatch = batches.find(b => b.id === form.batchId || b._id === form.batchId);
+  const maxGrams = selectedBatch ? getBatchRemainingGrams(selectedBatch) : Infinity;
 
   function handleChange(field, value) {
     setForm(prev => ({ ...prev, [field]: value }));
     if (errors[field]) setErrors(prev => ({ ...prev, [field]: '' }));
+    if (submitError) setSubmitError('');
   }
 
   function validate() {
     const e = {};
-    if (!form.shopkeeper) e.shopkeeper = 'Select a shopkeeper';
+    if (!form.shopkeeper.trim()) e.shopkeeper = 'Select a shopkeeper';
     if (!form.batchId) e.batchId = 'Select a stock batch';
-    if (!form.weight || isNaN(form.weight) || parseFloat(form.weight) <= 0)
+    if (!form.weight || isNaN(form.weight) || weightGrams <= 0)
       e.weight = 'Enter valid weight';
-    else if (parseFloat(form.weight) > maxWeight)
-      e.weight = `Max available: ${maxWeight} Mans`;
+    else if (weightGrams > maxGrams)
+      e.weight = `Max available: ${gramsToMans(maxGrams).toFixed(2)} Mans (${gramsToKg(maxGrams).toFixed(1)} KG)`;
     if (!form.rate || isNaN(form.rate) || parseFloat(form.rate) <= 0)
       e.rate = 'Enter valid rate';
     return e;
   }
 
-  function handleSubmit() {
+  async function handleSubmit() {
+    if (isSubmitting) return;
     const e = validate();
     if (Object.keys(e).length > 0) { setErrors(e); return; }
-    onSave({ ...form, total });
+    setIsSubmitting(true);
+    setSubmitError('');
+    try {
+      await onSave({ ...form, weightGrams, total });
+    } catch (err) {
+      setSubmitError(err?.message || 'Failed to record sale. Please try again.');
+    } finally {
+      setIsSubmitting(false);
+    }
   }
 
   return (
@@ -128,20 +157,47 @@ export default function NewSaleModal({ onClose, onSave, batches, shopkeepers }) 
           {/* Row 2: Weight + Rate */}
           <div className="modal-row">
             <div className="modal-field">
-              <label className="modal-label">Weight (Mans) <span className="req">*</span></label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="modal-label" style={{ marginBottom: 0 }}>Weight ({form.weightUnit}) <span className="req">*</span></label>
+                <div className="flex gap-1">
+                  {['Man', 'KG'].map(unit => (
+                    <button
+                      key={unit}
+                      type="button"
+                      onClick={() => handleChange('weightUnit', unit)}
+                      style={{
+                        padding: '2px 8px',
+                        fontSize: '0.7rem',
+                        borderRadius: '4px',
+                        border: '1px solid #3f3f46',
+                        background: form.weightUnit === unit ? '#3b82f6' : 'transparent',
+                        color: form.weightUnit === unit ? '#fff' : '#a1a1aa',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      {unit}
+                    </button>
+                  ))}
+                </div>
+              </div>
               <div className={`modal-input-wrap ${errors.weight ? 'has-error' : ''}`}>
                 <Scale size={16} className="input-icon" />
                 <input
                   className="modal-input"
                   type="number"
                   min="0"
-                  step="0.5"
-                  placeholder="e.g. 5"
+                  step={form.weightUnit === 'KG' ? '1' : '0.25'}
+                  placeholder={form.weightUnit === 'KG' ? 'e.g. 40' : 'e.g. 5'}
                   value={form.weight}
                   onChange={e => handleChange('weight', e.target.value)}
                 />
-                <span className="input-suffix">Man</span>
+                <span className="input-suffix">{form.weightUnit}</span>
               </div>
+              {weightGrams > 0 && (
+                <span className="text-xs text-secondary" style={{ marginTop: '4px', display: 'block' }}>
+                  = {gramsToMans(weightGrams).toFixed(2)} Mans ({gramsToKg(weightGrams).toFixed(1)} KG)
+                </span>
+              )}
               {errors.weight && <span className="field-error">{errors.weight}</span>}
             </div>
 
@@ -213,6 +269,25 @@ export default function NewSaleModal({ onClose, onSave, batches, shopkeepers }) 
             </div>
           )}
 
+          {form.paymentStatus === 'Pending' && (
+            <div className="modal-field">
+              <label className="modal-label">Due Date <span className="optional">(optional)</span></label>
+              <input
+                type="date"
+                className="modal-input"
+                style={{ width: '100%', padding: '10px 12px' }}
+                value={form.dueDate}
+                onChange={e => handleChange('dueDate', e.target.value)}
+              />
+            </div>
+          )}
+
+          {submitError && (
+            <div style={{ padding: '10px 12px', borderRadius: '8px', background: 'rgba(239,68,68,0.1)', border: '1px solid rgba(239,68,68,0.3)', color: '#ef4444', fontSize: '0.85rem' }}>
+              {submitError}
+            </div>
+          )}
+
           {/* Notes */}
           <div className="modal-field">
             <label className="modal-label">Notes <span className="optional">(optional)</span></label>
@@ -228,9 +303,9 @@ export default function NewSaleModal({ onClose, onSave, batches, shopkeepers }) 
 
         {/* ── Footer ── */}
         <div className="modal-footer">
-          <button className="modal-cancel" onClick={onClose}>Cancel</button>
-          <button className="modal-submit" onClick={handleSubmit}>
-            <Plus size={18} /> Record Sale
+          <button className="modal-cancel" onClick={onClose} disabled={isSubmitting}>Cancel</button>
+          <button className="modal-submit" onClick={handleSubmit} disabled={isSubmitting}>
+            <Plus size={18} /> {isSubmitting ? 'Saving...' : 'Record Sale'}
           </button>
         </div>
       </div>

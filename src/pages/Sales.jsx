@@ -1,16 +1,32 @@
 // src/pages/Sales.jsx
 import { useState, useEffect } from 'react';
-import { Plus, Trash2 } from 'lucide-react';
+import { createPortal } from 'react-dom';
+import { Plus, Trash2, Edit2, X } from 'lucide-react';
 import GlobalHeader from '../components/GlobalHeader';
 import { useApp }   from '../context/AppContext';
 import { db } from '../firebase';
-import { collection, onSnapshot, query, orderBy, doc, updateDoc, increment, deleteDoc } from 'firebase/firestore';
+import { collection, onSnapshot, query, orderBy } from 'firebase/firestore';
+import { executeCancelSaleTransaction, executeEditSaleTransaction } from '../services/posTransactions';
+import {
+  getSaleWeightGrams,
+  gramsToMans,
+  gramsToKg,
+  mansToGrams,
+  formatPKR,
+} from '../utils/posCalculations';
 
 export default function Sales() {
   const { openSaleModal, globalSearchQuery } = useApp();
   const [salesData, setSalesData] = useState([]);
   const [inventoryBatches, setInventoryBatches] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [editingSale, setEditingSale] = useState(null);
+  const [editWeight, setEditWeight] = useState('');
+  const [editRate, setEditRate] = useState('');
+  const [editStatus, setEditStatus] = useState('Paid');
+  const [editMethod, setEditMethod] = useState('Cash');
+  const [editError, setEditError] = useState('');
+  const [isSavingEdit, setIsSavingEdit] = useState(false);
 
   useEffect(() => {
     const qSales = query(collection(db, 'sales'), orderBy('createdAt', 'desc'));
@@ -49,60 +65,46 @@ export default function Sales() {
   });
 
   const handleDeleteSale = async (sale) => {
-    if (!window.confirm("Are you sure you want to delete this sale? This will automatically restore the shopkeeper's ledger balance and the inventory stock.")) {
+    if (!window.confirm("Are you sure you want to cancel this sale? This will atomically restore stock, rollback the shopkeeper's ledger, and log an audit record.")) {
       return;
     }
-    
     try {
-      // 1. Rollback shopkeeper balances
-      if (sale.shopkeeperId) {
-        try {
-          const shopRef = doc(db, 'shopkeepers', sale.shopkeeperId);
-          const updates = {
-            totalSales: increment(-parseFloat(sale.total || 0))
-          };
-          if (sale.paymentStatus === 'Paid') {
-            updates.totalPaid = increment(-parseFloat(sale.total || 0));
-          }
-          await updateDoc(shopRef, updates);
-        } catch (err) {
-          console.warn("Could not update shopkeeper balance (maybe deleted?):", err);
-        }
-      }
-
-      // 2. Rollback inventory batch
-      if (sale.batchId) {
-        try {
-          // Find the batch by its logical ID (B-xxxx)
-          // In Sales.jsx we pushed { id: doc.id, ...doc.data() } which means doc.data().id overwrote it.
-          // Let's use the actual array we have in state. Wait, we don't have the firestore doc ID if it was overwritten.
-          // Let's update how we fetch inventoryBatches to store _id as well, then use it here.
-          const batch = inventoryBatches.find(b => b.id === sale.batchId || b.batchId === sale.batchId);
-          if (batch && batch._id) {
-            const currentRemaining = parseFloat(batch.remaining || 0);
-            const addedWeight = parseFloat(sale.weight || 0);
-            const newRemaining = currentRemaining + addedWeight;
-            
-            let newStatus = 'In Stock';
-            if (newRemaining <= 0) newStatus = 'Sold Out';
-            else if (newRemaining <= 20) newStatus = 'Low';
-
-            const batchRef = doc(db, 'inventoryBatches', batch._id);
-            await updateDoc(batchRef, {
-              remaining: newRemaining.toString(),
-              status: newStatus
-            });
-          }
-        } catch (err) {
-          console.warn("Could not update inventory batch (maybe deleted?):", err);
-        }
-      }
-
-      // 3. Delete sale record
-      await deleteDoc(doc(db, 'sales', sale.id));
+      const batch = inventoryBatches.find(b => b.id === sale.batchId || b._id === sale.batchDocId);
+      await executeCancelSaleTransaction(sale, batch?._id);
     } catch (e) {
       console.error("Error deleting sale:", e);
-      alert("Failed to delete sale.");
+      alert(e?.message || "Failed to delete sale.");
+    }
+  };
+
+  const openEditModal = (sale) => {
+    setEditingSale(sale);
+    setEditWeight(gramsToMans(getSaleWeightGrams(sale)).toString());
+    setEditRate((sale.rate || '').toString());
+    setEditStatus(sale.paymentStatus || 'Paid');
+    setEditMethod(sale.paymentMethod || 'Cash');
+    setEditError('');
+  };
+
+  const handleSaveEdit = async (e) => {
+    e.preventDefault();
+    if (!editingSale || isSavingEdit) return;
+    setIsSavingEdit(true);
+    setEditError('');
+    try {
+      const batch = inventoryBatches.find(b => b.id === editingSale.batchId || b._id === editingSale.batchDocId);
+      await executeEditSaleTransaction(editingSale, batch?._id, {
+        weightGrams: mansToGrams(editWeight),
+        ratePerMan: parseFloat(editRate),
+        paymentStatus: editStatus,
+        paymentMethod: editMethod,
+        notes: editingSale.notes || '',
+      });
+      setEditingSale(null);
+    } catch (err) {
+      setEditError(err?.message || 'Failed to update sale.');
+    } finally {
+      setIsSavingEdit(false);
     }
   };
 
@@ -145,6 +147,7 @@ export default function Sales() {
                   <th>Date &amp; Time</th>
                   <th>Shopkeeper</th>
                   <th>Weight</th>
+                  <th>Cost / Man</th>
                   <th>Rate / Man</th>
                   <th>Total Amount</th>
                   <th>Profit</th>
@@ -154,32 +157,49 @@ export default function Sales() {
               </thead>
               <tbody>
                 {filteredSales.map((sale) => {
-                  const batch = inventoryBatches.find(b => b.id === sale.batchId);
-                  const costPerMan = batch ? parseFloat(batch.price || 0) : parseFloat(sale.rate || 0);
-                  const cost = costPerMan * parseFloat(sale.weight || 0);
-                  const profit = parseFloat(sale.total || 0) - cost;
+                  const batch = inventoryBatches.find(b => b.id === sale.batchId || b._id === sale.batchDocId);
+                  const wGrams = getSaleWeightGrams(sale);
+                  const costPerMan = typeof sale.costPrice === 'number' && sale.costPrice > 0
+                    ? sale.costPrice
+                    : (batch ? parseFloat(batch.price || 0) : 0);
+                  const profit = typeof sale.profit === 'number'
+                    ? sale.profit
+                    : (costPerMan > 0 ? parseFloat(sale.total || 0) - (costPerMan * gramsToMans(wGrams)) : 0);
                   
                   return (
                   <tr key={sale.id}>
                     <td className="text-secondary">{sale.date}</td>
                     <td className="font-bold text-primary">{sale.shopkeeperName}</td>
-                    <td>{sale.weight} Mans</td>
-                    <td>₨ {parseFloat(sale.rate).toLocaleString()}</td>
-                    <td className="font-bold text-accent">₨ {parseFloat(sale.total).toLocaleString()}</td>
-                    <td className="font-bold" style={{ color: '#22c55e' }}>₨ {parseFloat(profit).toLocaleString()}</td>
+                    <td>
+                      <div>{gramsToMans(wGrams).toFixed(2)} Mans</div>
+                      <div className="text-xs text-secondary">{gramsToKg(wGrams).toFixed(1)} KG</div>
+                    </td>
+                    <td className="text-secondary">{costPerMan > 0 ? formatPKR(costPerMan) : '—'}</td>
+                    <td>{formatPKR(sale.rate)}</td>
+                    <td className="font-bold text-accent">{formatPKR(sale.total)}</td>
+                    <td className="font-bold" style={{ color: profit >= 0 ? '#22c55e' : '#ef4444' }}>{formatPKR(profit)}</td>
                     <td>
                       <span className={`badge ${sale.paymentStatus === 'Paid' ? 'badge-success' : 'badge-warning'}`}>
                         {sale.paymentStatus}
                       </span>
                     </td>
                     <td>
-                      <button 
-                        onClick={() => handleDeleteSale(sale)}
-                        className="text-secondary hover:text-danger transition-colors p-1"
-                        title="Delete Sale"
-                      >
-                        <Trash2 size={16} />
-                      </button>
+                      <div className="flex items-center gap-2">
+                        <button
+                          onClick={() => openEditModal(sale)}
+                          className="text-secondary hover:text-accent transition-colors p-1"
+                          title="Edit Sale"
+                        >
+                          <Edit2 size={16} />
+                        </button>
+                        <button 
+                          onClick={() => handleDeleteSale(sale)}
+                          className="text-secondary hover:text-danger transition-colors p-1"
+                          title="Cancel Sale"
+                        >
+                          <Trash2 size={16} />
+                        </button>
+                      </div>
                     </td>
                   </tr>
                   );
@@ -239,6 +259,89 @@ export default function Sales() {
           </div>
         )}
       </div>
+
+      {editingSale && createPortal(
+        <div className="modal-overlay" onClick={() => setEditingSale(null)}>
+          <div className="modal-box" style={{ maxWidth: '460px' }} onClick={e => e.stopPropagation()}>
+            <div className="modal-header">
+              <div className="modal-title-group">
+                <h2 className="modal-title">Edit Sale — {editingSale.shopkeeperName}</h2>
+              </div>
+              <button className="modal-close" onClick={() => setEditingSale(null)}><X size={20} /></button>
+            </div>
+            <form onSubmit={handleSaveEdit} className="modal-body">
+              <div className="modal-row">
+                <div className="modal-field">
+                  <label className="modal-label">Weight (Mans)</label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    required
+                    className="modal-input"
+                    value={editWeight}
+                    onChange={e => setEditWeight(e.target.value)}
+                  />
+                </div>
+                <div className="modal-field">
+                  <label className="modal-label">Selling Rate / Man (₨)</label>
+                  <input
+                    type="number"
+                    step="1"
+                    min="1"
+                    required
+                    className="modal-input"
+                    value={editRate}
+                    onChange={e => setEditRate(e.target.value)}
+                  />
+                </div>
+              </div>
+              <div className="modal-field">
+                <label className="modal-label">Payment Status</label>
+                <div className="payment-toggle">
+                  <button
+                    type="button"
+                    className={`pay-btn ${editStatus === 'Paid' ? 'pay-active-paid' : ''}`}
+                    onClick={() => setEditStatus('Paid')}
+                  >
+                    Paid
+                  </button>
+                  <button
+                    type="button"
+                    className={`pay-btn ${editStatus === 'Pending' ? 'pay-active-pending' : ''}`}
+                    onClick={() => setEditStatus('Pending')}
+                  >
+                    Pending
+                  </button>
+                </div>
+              </div>
+              {editStatus === 'Paid' && (
+                <div className="modal-field">
+                  <label className="modal-label">Payment Method</label>
+                  <select
+                    className="modal-select"
+                    value={editMethod}
+                    onChange={e => setEditMethod(e.target.value)}
+                  >
+                    <option value="Cash">Cash</option>
+                    <option value="Bank Transfer">Bank Transfer</option>
+                  </select>
+                </div>
+              )}
+              {editError && (
+                <div style={{ color: '#ef4444', fontSize: '0.85rem' }}>{editError}</div>
+              )}
+              <div className="modal-footer">
+                <button type="button" className="modal-cancel" onClick={() => setEditingSale(null)}>Cancel</button>
+                <button type="submit" className="modal-submit" disabled={isSavingEdit}>
+                  {isSavingEdit ? 'Saving...' : 'Save Changes'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>,
+        document.body
+      )}
     </div>
   );
 }
